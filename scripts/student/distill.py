@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from realityview import paths
-from realityview.student import CAM_FRAMES, EGO_DIM_CAM, FEAT_TIMES, Student, ego_vector
+from realityview.student import CAM_FRAMES, EGO_DIM_CAM, FEAT_TIMES, Feats, Student, ego_vector, feat2_dim
 
 VAL_SCENES = ("e8cf41e8", "ff28f961")
 
@@ -47,6 +47,9 @@ EGO_IN = _sd["ego.0.weight"].shape[1]
 FREE = EGO_IN == EGO_DIM_CAM
 _ft = os.path.join(os.path.dirname(args.teacher), "feat.txt")
 FEAT = open(_ft).read().strip() if os.path.exists(_ft) else "dino"
+_gt = os.path.join(os.path.dirname(args.teacher), "geo.txt")
+GEO = open(_gt).read().strip() if os.path.exists(_gt) else "points"
+MASK, WARP, DONE = {"points": ("m", "w", "warp_done"), "gs": ("n", "g", "gs_done")}[GEO]
 del _sd
 
 
@@ -54,10 +57,10 @@ class Data:
     def __init__(self, cache, val):
         self.items, self.scenes = [], {}
         for d in sorted(os.path.dirname(p) for p in glob.glob(os.path.join(cache, "*", "index.json"))):
-            if any(v in d for v in VAL_SCENES) != val or not os.path.exists(os.path.join(d, "warp_done")):
+            if any(v in d for v in VAL_SCENES) != val or not os.path.exists(os.path.join(d, DONE)):
                 continue
             idx = json.load(open(os.path.join(d, "index.json")))
-            self.scenes[d] = dict(idx=idx, dino=np.load(os.path.join(d, FEAT + ".npy"), mmap_mode="r"), ego=np.load(os.path.join(d, "ego.npy")),
+            self.scenes[d] = dict(idx=idx, dino=Feats(d, FEAT), ego=np.load(os.path.join(d, "ego.npy")),
                                   cams=np.load(os.path.join(d, "cams.npy")) if FREE else None)
             self.items += [(d, ci, s) for ci, s in idx["chunks"] if FREE or idx["chase"][ci].get("kind", "chase") == "chase"]
         self.have = set(self.items)
@@ -72,7 +75,7 @@ class Data:
             e = torch.from_numpy(ego_vector(sc["ego"], s, cams=[sc["cams"][ci, s + o] for o in CAM_FRAMES]))
         else:
             e = torch.from_numpy(ego_vector(sc["ego"], s, sc["idx"]["chase"][ci]))
-        g = torch.cat([lat("m", s), lat("w", s)])
+        g = torch.cat([lat(MASK, s), lat(WARP, s)])
         if aug and random.random() < args.p_corrupt:          # same context corruption the teacher was trained with
             offs = [o for o in (-12, -8, -6, -4, 4, 6, 8, 12) if (d, ci, s + o) in self.have]
             alt = lat("c", s + random.choice(offs))[:, 0] if offs and random.random() < 0.6 else \
@@ -148,10 +151,10 @@ def main():
     train, val = Data(args.cache, False), Data(args.cache, True)
     print(f"train {len(train.items)} chunks, val {len(val.items)} chunks", flush=True)
     sd = torch.load(args.teacher, map_location="cuda")
-    print("teacher:", "free view" if FREE else "chase only", "features", FEAT, flush=True)
-    teacher = Student(args.wan, rank=args.rank, geo=True, ego_dim=EGO_IN).cuda().eval()
+    print("teacher:", "free view" if FREE else "chase only", "features", FEAT, "warp", GEO, flush=True)
+    teacher = Student(args.wan, rank=args.rank, geo=True, ego_dim=EGO_IN, feat2_dim=feat2_dim(FEAT)).cuda().eval()
     teacher.load_state_dict(sd, strict=False); teacher.requires_grad_(False)
-    student = Student(args.wan, rank=args.rank, geo=True, meanflow=True, ego_dim=EGO_IN).cuda()
+    student = Student(args.wan, rank=args.rank, geo=True, meanflow=True, ego_dim=EGO_IN, feat2_dim=feat2_dim(FEAT)).cuda()
     r = student.load_state_dict(sd, strict=False)
     print("student missing (new):", [k for k in r.missing_keys if "h_emb" in k][:4], flush=True)
     student.dit.enable_gradient_checkpointing()
@@ -161,6 +164,7 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1, (s + 1) / 100) * (0.5 * (1 + math.cos(math.pi * s / args.steps)) * 0.9 + 0.1))
     os.makedirs(args.out, exist_ok=True)
     open(os.path.join(args.out, "feat.txt"), "w").write(FEAT)
+    open(os.path.join(args.out, "geo.txt"), "w").write(GEO)
     val_ids = random.Random(1).sample(range(len(val.items)), 8 if not args.smoke else 1)
     log, t0, run = open(os.path.join(args.out, "log.txt"), "a"), time.time(), []
     for step in range(1, args.steps + 1):

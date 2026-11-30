@@ -14,6 +14,7 @@ import torch.nn.functional as F
 CAMS = ["F", "FL", "FR", "BL", "BR", "B"]
 PAST = (2, 4, 6, 8, 12, 16, 20)     # up to 2 s back: the road under / beside the car was seen by the front cameras earlier
 MAX_DEPTH = 80.0
+CLOSE = 3            # splat-gap closing radius (px) of the warps the student sees
 
 
 def read_inputs(d, k):
@@ -54,6 +55,8 @@ class Splatter:
             r = torch.stack([(u - c["cx"]) / c["f"], (v - c["cy"]) / c["f"], torch.ones_like(u, dtype=torch.float32)], -1).float()
             self.rays.append(r.view(-1, 3))
         self.c2rig = [torch.tensor(c["c2rig"], device=dev, dtype=torch.float32) for c in meta["rig"]]
+        self.K = [(c["f"], c["cx"], c["cy"]) for c in meta["rig"]]
+        self.in_w, self.in_h = W, H
         self.tw, self.th, self.tf = meta["chase_w"], meta["chase_h"], meta["chase_f"]
 
     def points(self, depth_k, rgb_k, e2w):
@@ -93,10 +96,12 @@ class Splatter:
             filled |= torch.isfinite(zb)
         return img.view(H, W, 3), filled.view(H, W)
 
-    def render_fast(self, layers, c2w, with_depth=False):
+    def render_fast(self, layers, c2w, with_depth=False, close=0):
         """Same result as render_t in one pass over all layers: the z-buffer key is layer * 1000 + depth, so a pixel
         hit by an earlier (higher priority) layer is never taken by a later one, and depth decides inside a layer.
-        with_depth: also return the HxW camera depth of the winning points (0 where empty)."""
+        with_depth: also return the HxW camera depth of the winning points (0 where empty).
+        close: also fill gaps up to ~2*close px wide between splats (near the camera the rig pixels land further
+        apart than the 2x2 splat: dark streaks on the road) by push-pull, and count them as observed."""
         W, H = self.tw, self.th
         w2c = torch.linalg.inv(c2w)
         P = torch.cat([p for p, _ in layers]); C = torch.cat([c for _, c in layers])
@@ -120,10 +125,18 @@ class Splatter:
         img = torch.zeros(H * W, 3, device=self.dev, dtype=torch.uint8)
         img[idx[win]] = C[src[win]]
         filled = torch.isfinite(zb)
-        if with_depth:
-            z = torch.where(filled, torch.remainder(zb, 1000.0), torch.zeros_like(zb))
-            return img.view(H, W, 3), filled.view(H, W), z.view(H, W)
-        return img.view(H, W, 3), filled.view(H, W)
+        z = torch.where(filled, torch.remainder(zb, 1000.0), torch.zeros_like(zb))
+        img, filled, z = img.view(H, W, 3), filled.view(H, W), z.view(H, W)
+        if close:
+            k = 2 * close + 1
+            f = filled[None, None].float()
+            shut = -F.max_pool2d(-F.max_pool2d(f, k, 1, close), k, 1, close)        # morphological closing
+            gap = (shut[0, 0] > 0) & ~filled
+            x = torch.cat([img.permute(2, 0, 1).float(), z[None]])
+            x = torch.where(gap[None], _push_pull(x, filled, 4), x)
+            img = x[:3].permute(1, 2, 0).round().clamp(0, 255).byte()
+            z, filled = x[3], filled | gap
+        return (img, filled, z) if with_depth else (img, filled)
 
     def unproject_view(self, img, depth, c2w, far=60.0):
         """A rendered view (HxWx3 uint8, HxW depth, 0 = unknown) back to world points + colors; unknown pixels (sky,
@@ -134,16 +147,37 @@ class Splatter:
         p = torch.stack([(u.reshape(-1) + 0.5 - W / 2) / self.tf * z, (v.reshape(-1) + 0.5 - H / 2) / self.tf * z, z], -1)
         return p @ c2w[:3, :3].T + c2w[:3, 3], img.reshape(-1, 3)
 
-    def render(self, layers, c2w):
+    def render(self, layers, c2w, close=0):
         """numpy version of render_fast (render_t is the reference, layer-by-layer implementation)."""
-        img, m = self.render_fast(layers, c2w)
+        img, m = self.render_fast(layers, c2w, close=close)
         return img.cpu().numpy(), m.cpu().numpy()
 
 
 def fill_holes(img, mask, levels=7):
     """Push-pull hole filling on the GPU: HxWx3 uint8 + HxW bool (valid) -> HxWx3 uint8 where every empty pixel takes
     the average color of the nearest valid ones (normalized convolution over an image pyramid)."""
-    x = img.permute(2, 0, 1)[None].float(); m = mask[None, None].float()
+    out = _push_pull(img.permute(2, 0, 1).float(), mask, levels)
+    return out.permute(1, 2, 0).round().clamp(0, 255).byte()
+
+
+def paste_observed(gen, warp, mask, erode=2, feather=2.5):
+    """Hybrid output: the observed (warped camera) pixels over the generated frames, the generator only fills what no
+    camera saw; the seam is eroded and feathered. gen, warp: [T, H, W, 3] uint8, mask: [T, H, W] bool (tensors)."""
+    m = mask[:, None].float()
+    m = F.max_pool2d(-F.max_pool2d(-m, 5, 1, 2), 5, 1, 2)                  # opening: drop speckle
+    m = -F.max_pool2d(-m, 2 * erode + 1, 1, erode)                          # keep away from splat borders
+    r = int(3 * feather)
+    g = torch.exp(-torch.arange(-r, r + 1, device=m.device, dtype=torch.float32) ** 2 / (2 * feather ** 2))
+    g = g / g.sum()
+    m = F.conv2d(F.pad(m, (r, r, 0, 0), mode="replicate"), g.view(1, 1, 1, -1))
+    m = F.conv2d(F.pad(m, (0, 0, r, r), mode="replicate"), g.view(1, 1, -1, 1))
+    m = m[:, 0, ..., None]
+    return (warp.float() * m + gen.float() * (1 - m)).round().byte()
+
+
+def _push_pull(x, mask, levels=7):
+    """[C, H, W] float + HxW bool (valid) -> [C, H, W], empty pixels filled from the nearest valid ones."""
+    x = x[None]; m = mask[None, None].float()
     pyr = [(x * m, m)]
     for _ in range(levels):                                     # push: average valid pixels into coarser levels
         c, w = pyr[-1]
@@ -153,8 +187,7 @@ def fill_holes(img, mask, levels=7):
     for c, w in reversed(pyr[:-1]):                              # pull: fill each level's holes from the coarser one
         up = F.interpolate(fill, size=c.shape[-2:], mode="bilinear", align_corners=False)
         fill = torch.where(w > 1e-6, c / w.clamp(min=1e-6), up)
-    out = torch.where(m > 0, x, fill)
-    return out[0].permute(1, 2, 0).round().clamp(0, 255).byte()
+    return torch.where(m > 0, x, fill)[0]
 
 
 def pack_mask(masks):

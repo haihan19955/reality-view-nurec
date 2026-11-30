@@ -31,6 +31,11 @@ the `render_all_*` scripts start one container per scene.
 | 6 orbit tracks per scene | `bash scripts/nurec/render_all_orbit.sh` | `orbit<i>/`, `meta.json` updated | ~12 min |
 | Difix clean-up | `python scripts/nurec/clean_teacher.py --fp16` | `<k>_fix.jpg` | ~2 h |
 
+To grow the dataset: `python scripts/nurec/make_download_list.py N` picks N scenes that have the rear cameras the
+input rig needs (about a third of NuRec scenes do not), checked remotely from each `.usdz` directory without
+downloading it. `bash scripts/nurec/process_new_scenes.sh` then runs every step below for new scenes, and
+`scripts/nurec/watch_downloads.sh` does that automatically as browser downloads finish.
+
 Orbit tracks (`render_orbit.py`) are random but smooth (keyframes every 1.5 s, smoothstep) and seeded per scene.
 Their range is limited to what NuRec renders cleanly: pitch 8–35°, distance 6–12 m, camera at most 5 m high. Higher
 views smear, and cameras inside trees happen. Check `work/outputs/` contact sheets before training.
@@ -41,6 +46,13 @@ views smear, and cameras inside trees happen. Check `work/outputs/` contact shee
 |---|---|---|---|
 | Latents, features, ego motion, camera poses | `python scripts/student/prepare.py [--dino3]` | `lat/c*.pt`, `dino.npy`, `ego.npy`, `cams.npy`, `index.json` | ~25 min |
 | Point-cloud warps | `python scripts/student/prepare_warp.py` | `lat/w*.pt`, `lat/m*.pt`, `warp_done` | ~35 min |
+
+The warp fills what the current frame does not see with points of the past 2 s. Past points inside a tracked
+object's cuboid (NuRec `sequence_tracks.json`, kept in `teacher/<scene>/nurec/`) are moved with the object to the
+current time (`realityview/tracks.py`), so passing cars do not leave smeared trails, and splat gaps up to ~6 px are
+closed (dark streaks on the road near the camera). For scenes whose `.usdz` is gone,
+`python scripts/nurec/fetch_annotations.py` reads the annotation files straight from the dataset (~6 MB per scene);
+`prepare_warp.py --force` re-renders the existing warps.
 
 Both are incremental: new cameras (for example new orbit tracks) are added without redoing the rest. Chunks are 9
 frames (1 context + 8 new), every 2 frames on chase cameras and every 4 frames on orbit tracks: 4617 training chunks.
@@ -92,8 +104,42 @@ The status line shows the generation speed and the per-chunk timing (warp / enco
 When measuring latency, keep the page visible: a hidden tab throttles `requestAnimationFrame` and makes the viewer
 look several times slower than it is.
 
-## 7. Known issues
+## 7. v0.3: ReconDrive condition, no paste
+
+v0.3 replaces the point-cloud warp and the pasted observed pixels with one shared encoder pass per frame (in the
+spirit of a shared vision encoder feeding the generator):
+
+- **ReconDrive** (`realityview/ffgs.py`, `realityview/condition.py`) runs once per frame on the 6 rig cameras and
+  gives the multi-view tokens (global-attention half of the last aggregator layer, pooled to 8×14 per camera), the
+  depth used for the vehicle proxies (replaces DA3), and on keyframes the static Gaussians.
+- **Geometry condition**: the Gaussians of the last 4 keyframes (moving objects removed) plus textured vehicle
+  proxies, rendered into the target camera. Holes stay empty and every output pixel is generated (no paste).
+- **Camera features `dino+rd`**: DINOv2 through the existing projection plus the ReconDrive tokens through a
+  zero-initialized second projection, so training starts exactly from the v0.2 model. Replacing DINOv2 outright
+  made the loss jump from 0.10 to 1.28.
+
+```bash
+python scripts/student/prepare_gs.py [--preview DIR]  # rd.npy, lat/g*.pt, lat/n*.pt, gs_done (~1.5 min/scene)
+python scripts/student/train.py --geo --free_view --geo_src gs --feat dino+rd \
+    --init $RV_WORK/checkpoints/student_free2/last.pt --p_corrupt 0.5 --p_drop_geo 0.1 \
+    --steps 10000 --out $RV_WORK/checkpoints/student_v3            # ~4.1 s/step, ≈ 11.5 h
+python scripts/student/distill.py --teacher $RV_WORK/checkpoints/student_v3/last.pt --steps 2500 \
+    --out $RV_WORK/checkpoints/student_mf_v3                       # ~6.4 s/step, ≈ 4.5 h
+python scripts/demo/freeview_demo.py --ckpt $RV_WORK/checkpoints/student_v3/last.pt --scene e8cf41e8 \
+    --out demo.mp4 [--debug]                                       # scripted free-view rollout (keep local: NuRec data)
+bash viewer/run_live.sh --ckpt $RV_WORK/checkpoints/student_mf_v3/last.pt   # geo mode read from geo.txt
+```
+
+`train.py` writes `feat.txt` and `geo.txt` next to the checkpoint; `distill.py`, `sample.py`, the demo and the
+viewer read them. Results on 56 scenes: validation at the highest noise level fell from 0.287 to 0.261 (chase) and
+0.337 to 0.307 (orbit) over 10000 steps; distilled 1-step / 2-step x0 error 0.0118 / 0.0064. The viewer runs at
+11–17 fps (warp ~0.1 s, 1-step generation ~0.26 s per 8 frames): vehicle proxies are precomputed for every frame at
+start-up (~12 s), and after a large view jump the Gaussian render of the new view seeds the context frame.
+
+## 8. Known issues
 
 - Side and front views of held-out scenes are blurry; the training curves were still improving at 6000 steps.
 - DINOv3 must run in bf16 (fp16 overflows to NaN); its tokens are scaled ×4.8 to match DINOv2's statistics.
 - Large drag rotations stretch near objects in the reprojection preview until generated frames arrive.
+- v0.3: distant background (trees, buildings) stays blurry, more so with 1–2 step MeanFlow sampling. Below the
+  trained pitch range (8°) the sky has no Gaussians and comes out dark.

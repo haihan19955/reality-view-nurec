@@ -25,6 +25,7 @@ import os
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -33,8 +34,9 @@ import torch
 
 from realityview import ego_car, paths
 from realityview.geometry import orbit_camera
-from realityview.student import CAM_FRAMES, EGO_DIM, EGO_DIM_CAM, FEAT_TIMES, Student, ego_vector
-from realityview.warp import PAST, Splatter, fill_holes, frame_depth, pack_mask, read_inputs
+from realityview.student import CAM_FRAMES, EGO_DIM, EGO_DIM_CAM, FEAT_TIMES, Feats, Student, ego_vector, feat2_dim
+from realityview.tracks import Tracks, compensated_layers
+from realityview.warp import CLOSE, PAST, Splatter, fill_holes, frame_depth, pack_mask, paste_observed, read_inputs
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--scene", default="e8cf41e8")
@@ -52,7 +54,21 @@ ap.add_argument("--dec", default="tae", choices=["tae", "full"], help="VAE that 
 ap.add_argument("--no_lidar_scale", action="store_true", help="DA3 metric depth alone (camera-only car)")
 ap.add_argument("--feat", default="", help="camera feature cache (dino / dino3); default: from the checkpoint folder's feat.txt, else dino")
 ap.add_argument("--port", type=int, default=8771)
+ap.add_argument("--no_paste", action="store_true",
+                help="show the raw generator output; default: observed (warped camera) pixels pasted over it, the "
+                     "generator only fills what no camera saw, and the composite is the next chunk's context")
+ap.add_argument("--no_tracks", action="store_true", help="do not move past points of tracked objects (NuRec tracks)")
+ap.add_argument("--geo", default="", choices=["", "points", "hybrid", "gs"],
+                help="warp geometry: point cloud; hybrid = ReconDrive feed-forward Gaussians for the static scene + "
+                     "track-box vehicle proxies, point cloud only where neither covers (realityview/ffgs.py); gs = the "
+                     "v0.3 condition (realityview/condition.py: Gaussians + proxies only, ReconDrive features, no DA3). "
+                     "Default: the checkpoint folder's geo.txt (gs for v0.3 students), else points")
 args = ap.parse_args()
+_gt = os.path.join(os.path.dirname(args.ckpt), "geo.txt")
+if not args.geo:
+    args.geo = "gs" if os.path.exists(_gt) and open(_gt).read().strip() == "gs" else "points"
+if args.geo == "gs":
+    args.no_paste = True        # v0.3: every pixel is generated, the warp only conditions
 dev = "cuda"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.html")
 VAL_SCENES = ("e8cf41e8", "ff28f961")
@@ -131,16 +147,34 @@ class View:
 
 class Engine:
     def __init__(self):
-        from diffusers import AutoencoderKLWan
-        from realityview.depth import MetricDepth
         self.tdir = [d for d in glob.glob(os.path.join(args.teacher, "*")) if args.scene in d][0]
         self.cdir = [d for d in glob.glob(os.path.join(args.cache, "*")) if args.scene in d][0]
         self.meta = json.load(open(os.path.join(self.tdir, "meta.json")))
         ft = os.path.join(os.path.dirname(args.ckpt), "feat.txt")
         feat = args.feat or (open(ft).read().strip() if os.path.exists(ft) else "dino")
-        self.dino = np.load(os.path.join(self.cdir, feat + ".npy"), mmap_mode="r")
         self.ego = np.load(os.path.join(self.cdir, "ego.npy"))
         self.N = len(self.meta["frames"])
+        self.gs = None
+        if args.geo == "gs":
+            from realityview.condition import GsCondition
+            t0 = time.time()
+            self.gs = GsCondition(self.tdir, self.meta, dev, tracks=not args.no_tracks,
+                                  log=lambda s: print(s, f"({time.time() - t0:.0f}s)", flush=True))
+            if self.gs.tracks is not None:
+                self.gs.precompute()
+            self.dino = Feats(self.cdir, feat, tokens=self.gs.tokens)
+            self.sp, self.E, self.bg = self.gs.sp, self.gs.E, None
+            self.rgb = [torch.from_numpy(r).to(dev) for r in self.gs.rgb]
+            print(f"scene {self.meta['scene']}: {self.N} frames, ReconDrive condition {time.time() - t0:.0f}s", flush=True)
+        else:
+            self.dino = Feats(self.cdir, feat)
+            self._init_points()
+        self.gen = {}                  # frame -> (generated RGB HxWx3 uint8, its depth, c2rig): for /preview
+        self._init_model(feat)
+
+    def _init_points(self):
+        """v0.2 geometry: DA3 (+ lidar scale) point clouds, optionally the hybrid ReconDrive background."""
+        from realityview.depth import MetricDepth
         t0 = time.time()
         da3 = MetricDepth(args.da3)
         self.rgb, self.depth = [], []
@@ -152,12 +186,26 @@ class Engine:
         print(f"scene {self.meta['scene']}: {self.N} frames, depth {time.time() - t0:.0f}s", flush=True)
         self.E = [torch.tensor(f["ego2world"], device=dev, dtype=torch.float32) for f in self.meta["frames"]]
         self.sp = Splatter(self.meta, dev)
+        self.times = [f["t_us"] for f in self.meta["frames"]]
+        tp = os.path.join(self.tdir, "nurec", "sequence_tracks.json")
+        self.tracks = Tracks(tp, dev) if os.path.exists(tp) and not args.no_tracks else None
+        print("object tracks:", "yes" if self.tracks else "no", flush=True)
+        self.bg = None
+        if args.geo == "hybrid":
+            from realityview.ffgs import GaussianBackground
+            t0 = time.time()
+            self.bg = GaussianBackground(self.sp, self.rgb, self.E, self.times, self.tracks, dev,
+                                         log=lambda s: print(s, f"({time.time() - t0:.0f}s)", flush=True))
         self.pts_cache, self.pts_lock = {}, threading.RLock()
-        self.gen = {}                  # frame -> (generated RGB HxWx3 uint8, its point-cloud depth, c2rig): for /preview
+        self.lay_cache = {}
+
+    def _init_model(self, feat):
+        from diffusers import AutoencoderKLWan
         sd = torch.load(args.ckpt, map_location=dev)
         # free-view checkpoints take the camera pose of frames CAM_FRAMES in the ego tokens; chase-only ones a fixed config
         self.free = sd["ego.0.weight"].shape[1] == EGO_DIM_CAM
-        self.model = Student(args.wan, geo=True, meanflow=True, ego_dim=EGO_DIM_CAM if self.free else EGO_DIM).to(dev).eval()
+        self.model = Student(args.wan, geo=True, meanflow=True, ego_dim=EGO_DIM_CAM if self.free else EGO_DIM,
+                             feat2_dim=feat2_dim(feat)).to(dev).eval()
         r = self.model.load_state_dict(sd, strict=False)
         print("model", args.ckpt, "free view" if self.free else "chase only", "features", feat, flush=True)
         assert not r.unexpected_keys, r.unexpected_keys
@@ -186,17 +234,34 @@ class Engine:
     def points(self, j):
         with self.pts_lock:            # shared by the generator thread and the /preview handlers
             if j not in self.pts_cache:
-                self.pts_cache[j] = self.sp.points(self.depth[j].float(), self.rgb[j], self.E[j])
+                if self.tracks is not None:    # tracked vehicles as textured proxy shapes, labels for moving them
+                    self.pts_cache[j] = self.tracks.frame_points(self.sp, self.depth[j].float(), self.rgb[j], self.E[j], self.times[j])
+                else:
+                    self.pts_cache[j] = self.sp.points(self.depth[j].float(), self.rgb[j], self.E[j])
                 for old in [x for x in self.pts_cache if abs(x - j) > 48]:   # generator window + what is on screen
                     del self.pts_cache[old]
             return self.pts_cache[j]
 
     def layers(self, j):
-        return [self.points(j)] + [self.points(j - p) for p in PAST if j - p >= 0]
+        """frame j's points + the past frames' (moving objects carried to frame j's time)."""
+        with self.pts_lock:
+            if j not in self.lay_cache:
+                self.lay_cache[j] = compensated_layers(self.points, j, self.times, PAST, self.tracks)
+                while len(self.lay_cache) > 12:          # moved copies cost ~70 MB per frame: keep the latest only
+                    del self.lay_cache[next(iter(self.lay_cache))]
+            return self.lay_cache[j]
 
     def warp(self, j, c2rig):
-        """point-cloud warp into the camera c2rig at frame j: RGB, observed mask, depth (all HxW tensors)."""
-        return self.sp.render_fast(self.layers(j), self.E[j] @ c2rig, with_depth=True)
+        """warp into the camera c2rig at frame j: RGB, observed mask, depth (all HxW tensors). Hybrid geometry: the
+        Gaussian render wherever it covers, the point cloud in the rest. gs: Gaussians + vehicle proxies only."""
+        if self.gs is not None:
+            return self.gs.warp(j, c2rig)
+        c2w = self.E[j] @ c2rig
+        rgb, m, d = self.sp.render_fast(self.layers(j), c2w, with_depth=True, close=CLOSE)
+        if self.bg is None:
+            return rgb, m, d
+        g, gm, gd = self.bg.render(j, c2w, self.sp.tf, self.sp.tw, self.sp.th)
+        return torch.where(gm[..., None], g, rgb), gm | m, torch.where(gm, gd, d)
 
     @torch.no_grad()
     def reproject(self, j, c2rig_new):
@@ -207,7 +272,13 @@ class Engine:
             return None
         img, depth, c2rig = g
         gen = self.sp.unproject_view(img, depth, self.E[j] @ c2rig)
-        out, m = self.sp.render_fast([gen] + self.layers(j), self.E[j] @ torch.as_tensor(c2rig_new, device=dev, dtype=torch.float32))
+        c2rig_new = torch.as_tensor(c2rig_new, device=dev, dtype=torch.float32)
+        if self.gs is not None or self.bg is not None:    # generated frame where it reaches, the warp elsewhere
+            o, m = self.sp.render_fast([gen], self.E[j] @ c2rig_new)
+            w, wm, _ = self.warp(j, c2rig_new)
+            out, m = torch.where(m[..., None], o, w), m | wm
+        else:
+            out, m = self.sp.render_fast([gen] + self.layers(j), self.E[j] @ c2rig_new)
         return fill_holes(out, m).cpu().numpy()[..., ::-1]           # newly exposed areas / splat gaps
 
     @torch.no_grad()
@@ -226,6 +297,10 @@ class Engine:
         else:
             e = ego_vector(self.ego, k, dict(back=6.0, height=2.5))
         e = torch.from_numpy(e)[None].to(dev)
+        if zc is None and self.gs is not None:
+            # no previous frame in this view (start / jump): the Gaussian render of frame k stands in for it, since a
+            # few-step model cannot draw a whole frame from pure noise (that chunk came out as colored noise)
+            zc = self.enc(ws[0].permute(2, 0, 1)[:, None][None].float() / 127.5 - 1)
         torch.cuda.synchronize(); tm["encode"] = time.time() - t0 - tm["warp"]
         z = torch.randn(1, 16, 3, 60, 104, device=dev, generator=self.g)
         tc = 1.0 if zc is None else 0.1
@@ -239,8 +314,10 @@ class Engine:
             z[:, :, 1:] = z[:, :, 1:] - (a - b) * u[:, :, 1:]
         torch.cuda.synchronize(); tm["generate"] = time.time() - t0 - tm["warp"] - tm["encode"]
         y = self.dec(z)[0, :, 1:]                                                     # 3, 8, H, W
-        zc = self.enc(y[:, -1:][None])
         rgb = ((y + 1) * 127.5).round().byte().permute(1, 2, 3, 0)                   # 8, H, W, 3 on the GPU
+        if not args.no_paste:
+            rgb = paste_observed(rgb, torch.stack(ws[1:]), torch.stack(ms[1:]))
+        zc = self.enc(rgb[-1].permute(2, 0, 1)[:, None][None].float() / 127.5 - 1)  # context = what was shown
         for j in range(8):
             self.gen[k + 1 + j] = (rgb[j], ds[j + 1], torch.as_tensor(c2rigs[j + 1], device=dev, dtype=torch.float32))
         for old in [x for x in self.gen if not k - 40 <= x <= k + 8]:
@@ -263,6 +340,7 @@ def compose(img, warp, c2rig, f, car, inset):
 
 
 VIEW = View()
+POOL = ThreadPoolExecutor(4)        # per-frame ego car drawing + JPEG encoding
 OUT = collections.deque()           # (seq, frame index, jpeg)
 OUT_COND = threading.Condition()
 STATS = {"status": "loading", "fps": 0.0}
@@ -314,11 +392,11 @@ def generator():
         ema = tm["total"] if ema is None else 0.7 * ema + 0.3 * tm["total"]
         STATS.update(status="running", fps=8 / ema, chunk_ms={n: round(t * 1000) for n, t in tm.items()},
                      cam={n: round(x, 1) for n, x in cur.items()})
-        jpgs = []
-        for j, (im, w) in enumerate(zip(frames, warps)):
-            im = compose(im, w, c2rigs[j + 1], eng.meta["chase_f"], VIEW.car, VIEW.inset)
+        def encode(j, car=VIEW.car, inset=VIEW.inset):   # ego car + JPEG, in parallel (cv2 / numpy release the GIL)
+            im = compose(frames[j], warps[j], c2rigs[j + 1], eng.meta["chase_f"], car, inset)
             cam = json.dumps({n: round(x, 1) for n, x in ps[j + 1].items()})
-            jpgs.append((k + 1 + j, cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes(), cam))
+            return k + 1 + j, cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes(), cam
+        jpgs = list(POOL.map(encode, range(len(frames))))
         with OUT_COND:
             for fi, b, cam in jpgs:
                 SEQ[0] += 1

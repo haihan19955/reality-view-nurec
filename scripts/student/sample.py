@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from realityview import paths
-from realityview.student import CAM_FRAMES, EGO_DIM_CAM, FEAT_TIMES, Student, ego_vector
+from realityview.student import CAM_FRAMES, EGO_DIM_CAM, FEAT_TIMES, Feats, Student, ego_vector, feat2_dim
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ckpt", required=True)
@@ -37,6 +37,9 @@ ap.add_argument("--start", default="teacher", choices=["teacher", "none"])
 ap.add_argument("--rank", type=int, default=64)
 ap.add_argument("--geo", action="store_true")
 ap.add_argument("--meanflow", action="store_true", help="distilled average-velocity model (distill.py); use --steps 1 or 2")
+ap.add_argument("--paste", action="store_true",
+                help="keep the warped point-cloud pixels where they exist and use the student only to fill holes "
+                     "(also feeds the composite back as context)")
 ap.add_argument("--out", default=os.path.join(paths.OUTPUTS, "student"))
 args = ap.parse_args()
 
@@ -60,13 +63,15 @@ def main():
     free = ego_in == EGO_DIM_CAM            # free-view checkpoint: camera pose per chunk in the ego tokens
     ft = os.path.join(os.path.dirname(args.ckpt), "feat.txt")
     feat = open(ft).read().strip() if os.path.exists(ft) else "dino"
-    dino, ego = np.load(os.path.join(cdir, feat + ".npy"), mmap_mode="r"), np.load(os.path.join(cdir, "ego.npy"))
+    gt_ = os.path.join(os.path.dirname(args.ckpt), "geo.txt")
+    mask_p, warp_p = ("n", "g") if os.path.exists(gt_) and open(gt_).read().strip() == "gs" else ("m", "w")
+    dino, ego = Feats(cdir, feat), np.load(os.path.join(cdir, "ego.npy"))
     cams = np.load(os.path.join(cdir, "cams.npy")) if free else None
     starts = sorted(s for ci, s in idx["chunks"] if ci == args.chase)
     k0 = starts[0]
     n_chunks = min(args.chunks, (idx["n"] - 1 - k0) // 8)
 
-    model = Student(args.wan, rank=args.rank, geo=args.geo, meanflow=args.meanflow, ego_dim=ego_in).cuda().eval()
+    model = Student(args.wan, rank=args.rank, geo=args.geo, meanflow=args.meanflow, ego_dim=ego_in, feat2_dim=feat2_dim(feat)).cuda().eval()
     missing = model.load_state_dict(sd, strict=False)
     assert not missing.unexpected_keys, missing.unexpected_keys
     vae = AutoencoderKLWan.from_pretrained(args.wan, subfolder="vae", torch_dtype=torch.bfloat16).cuda().eval()
@@ -77,6 +82,18 @@ def main():
     to_t = lambda im: torch.from_numpy(im[..., ::-1].copy()).cuda().permute(2, 0, 1)[:, None][None].float() / 127.5 - 1  # noqa: E731
     to_im = lambda x: ((x + 1) * 127.5).round().byte().permute(1, 2, 3, 0).cpu().numpy()[..., ::-1]  # noqa: E731
     teach = lambda k: cv2.imread(os.path.join(tdir, meta["frames"][k]["chase"][args.chase]["file"] + "_fix.jpg"))  # noqa: E731
+
+    def paste(im, k):
+        """observed warp pixels over the generated frame, feathered at the hole borders."""
+        wp = os.path.join(tdir, meta["frames"][k]["chase"][args.chase]["file"] + "_warp.jpg")
+        if not os.path.exists(wp):
+            return im
+        w = cv2.imread(wp)
+        m = (w.max(-1) > 10).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))       # drop speckle
+        m = cv2.erode(m, np.ones((5, 5), np.uint8)).astype(np.float32)
+        m = cv2.GaussianBlur(m, (0, 0), 2.5)[..., None]
+        return (w * m + im * (1 - m)).round().astype(np.uint8)
 
     sig = torch.linspace(1, 0, args.steps + 1)
     sig = args.shift * sig / (1 + (args.shift - 1) * sig)
@@ -95,9 +112,9 @@ def main():
             geo = None
             if args.geo:
                 lp = lambda p: os.path.join(cdir, "lat", f"{p}{args.chase}_{k:04d}.pt")      # noqa: E731
-                if not os.path.exists(lp("w")):
+                if not os.path.exists(lp(warp_p)):
                     print("no warp latent for chunk at", k, "- stopping"); break
-                geo = torch.cat([torch.load(lp("m")), torch.load(lp("w"))]).float()[None].cuda()
+                geo = torch.cat([torch.load(lp(mask_p)), torch.load(lp(warp_p))]).float()[None].cuda()
             x = torch.randn(1, 16, 3, 60, 104, device="cuda", generator=g)
             if zc is None:
                 tc = 1.0; ctx = x[:, :, :1].clone()
@@ -117,13 +134,15 @@ def main():
                 x[:, :, 1:] = x[:, :, 1:] + (sig[i + 1] - sig[i]) * v[:, :, 1:]
             x[:, :, :1] = zc if zc is not None else x[:, :, :1]
             y = to_im(dec(x)[0])[1:]                                  # 8 new frames
+            if args.paste:
+                y = np.stack([paste(im, k + 1 + j) for j, im in enumerate(y)])
             frames += list(y)
             gt = [teach(k + j) for j in range(1, 9)]
             psnr.append(np.mean([10 * np.log10(255 ** 2 / np.mean((a.astype(np.float32) - b) ** 2)) for a, b in zip(y, gt)]))
             print(f"chunk {c} frames {k + 1}-{k + 8}  PSNR vs teacher {psnr[-1]:.2f}  {(time.time() - t0) / (c + 1):.1f}s/chunk", flush=True)
             zc = enc(to_t(y[-1]))
     os.makedirs(args.out, exist_ok=True)
-    tag = f"{args.scene}_c{args.chase}_{args.start}_s{args.steps}_cfg{args.cfg}" + ("_geo" if args.geo else "") + (f"_g{args.gcfg}" if args.gcfg != 1.0 else "") + ("_mf" if args.meanflow else "")
+    tag = f"{args.scene}_c{args.chase}_{args.start}_s{args.steps}_cfg{args.cfg}" + ("_geo" if args.geo else "") + (f"_g{args.gcfg}" if args.gcfg != 1.0 else "") + ("_mf" if args.meanflow else "") + ("_paste" if args.paste else "")
     tmp = os.path.join("/tmp", "rv_" + tag); os.makedirs(tmp, exist_ok=True)
     for i, im in enumerate(frames):
         im = im.copy(); gt = teach(k0 + i).copy()

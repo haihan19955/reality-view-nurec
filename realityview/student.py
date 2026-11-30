@@ -30,9 +30,10 @@ LORA_TARGETS =["to_q", "to_k", "to_v", "to_out.0", "ffn.net.0.proj", "ffn.net.2"
 
 
 class Student(nn.Module):
-    def __init__(self, wan_path, rank=64, feat_dim=1024, n_cams=6, geo=False, geo_init=0.0, meanflow=False, ego_dim=EGO_DIM):
+    def __init__(self, wan_path, rank=64, feat_dim=1024, n_cams=6, geo=False, geo_init=0.0, meanflow=False, ego_dim=EGO_DIM,
+                 feat2_dim=0):
         super().__init__()
-        self.geo, self.meanflow, self._h = geo, meanflow, None
+        self.geo, self.meanflow, self._h, self.feat_dim = geo, meanflow, None, feat_dim
         from diffusers import WanTransformer3DModel
         from peft import LoraConfig
         self.dit = WanTransformer3DModel.from_pretrained(wan_path, subfolder="transformer", torch_dtype=torch.bfloat16)
@@ -41,6 +42,12 @@ class Student(nn.Module):
         self.dit.condition_embedder.text_embedder.requires_grad_(True)
         ctx = self.dit.config.text_dim
         self.feat = nn.Sequential(nn.LayerNorm(feat_dim), nn.Linear(feat_dim, ctx))
+        self.feat2 = None
+        if feat2_dim:
+            # second camera feature of the same tokens (ReconDrive multi-view tokens next to DINOv2), added to the first;
+            # zero init: a student trained on the first feature alone starts exactly where it was
+            self.feat2 = nn.Sequential(nn.LayerNorm(feat2_dim), nn.Linear(feat2_dim, ctx))
+            nn.init.zeros_(self.feat2[1].weight); nn.init.zeros_(self.feat2[1].bias)
         self.cam_emb = nn.Parameter(torch.zeros(n_cams, ctx))
         self.time_emb = nn.Parameter(torch.zeros(len(FEAT_TIMES), ctx))
         self.ego = nn.Sequential(nn.Linear(ego_dim, 1024), nn.SiLU(), nn.Linear(1024, N_EGO_TOK * ctx))
@@ -82,9 +89,12 @@ class Student(nn.Module):
         return {k: v for k, v in self.state_dict().items() if k in names}
 
     def context(self, feats, ego):
-        """feats [B, T, 6, 112, 1024], ego [B, EGO_DIM] -> [B, T*6*112 + N_EGO_TOK, text_dim]"""
+        """feats [B, T, 6, 112, feat_dim (+ feat2_dim)], ego [B, EGO_DIM] -> [B, T*6*112 + N_EGO_TOK, text_dim]"""
         B, T, C, N, _ = feats.shape
-        f = self.feat(feats.float()) + self.cam_emb[None, None, :, None] + self.time_emb[None, :, None, None]
+        f = self.feat(feats[..., :self.feat_dim].float())
+        if self.feat2 is not None:
+            f = f + self.feat2(feats[..., self.feat_dim:].float())
+        f = f + self.cam_emb[None, None, :, None] + self.time_emb[None, :, None, None]
         e = self.ego(ego.float()).view(B, N_EGO_TOK, -1)
         return torch.cat([f.reshape(B, T * C * N, -1), e], 1)
 
@@ -103,7 +113,26 @@ class Student(nn.Module):
             return self.dit(hidden_states=x.bfloat16(), timestep=ts, encoder_hidden_states=ctx, return_dict=False)[0].float()
 
 
-CAM_FRAMES = (0, 4, 8)                          # chunk frames whose camera pose (c2rig) is given (free-view models)
+class Feats:
+    """Camera features of a scene by name: "dino", "dino3", "rd" or "dino+rd" (concatenated on the channel axis, read
+    by Student(feat2_dim=1024)). Indexing by frame gives [6, 112, C]. tokens: in-memory rd features (GsCondition)."""
+
+    def __init__(self, cdir, name, tokens=None):
+        import os
+        import numpy as np
+        self.np = np
+        self.arrs = [tokens if n == "rd" and tokens is not None else np.load(os.path.join(cdir, n + ".npy"), mmap_mode="r")
+                     for n in name.split("+")]
+
+    def __getitem__(self, k):
+        return self.arrs[0][k] if len(self.arrs) == 1 else self.np.concatenate([a[k] for a in self.arrs], -1)
+
+
+def feat2_dim(name):
+    return 1024 if "+" in name else 0
+
+
+CAM_FRAMES = (0, 4, 8)                        # chunk frames whose camera pose (c2rig) is given (free-view models)
 EGO_DIM_CAM = 8 * 4 + 6 * len(CAM_FRAMES)       # (dx, dy, dz, dyaw) x 8 + (position / 10, forward) per CAM_FRAME
 
 

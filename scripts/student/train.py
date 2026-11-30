@@ -15,9 +15,10 @@ import numpy as np
 import torch
 
 from realityview import paths
-from realityview.student import CAM_FRAMES, EGO_DIM, EGO_DIM_CAM, FEAT_TIMES, Student, ego_vector
+from realityview.student import CAM_FRAMES, EGO_DIM, EGO_DIM_CAM, FEAT_TIMES, Feats, Student, ego_vector, feat2_dim
 
 VAL_SCENES = ("e8cf41e8", "ff28f961")
+GEO_FILES = {"points": ("m", "w", "warp_done"), "gs": ("n", "g", "gs_done")}    # mask / latent prefix, done marker
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--cache", default=os.path.join(paths.WORK, "student_cache"))
@@ -40,11 +41,17 @@ ap.add_argument("--geo_lr", type=float, default=10.0, help="lr multiplier of the
 ap.add_argument("--p_corrupt", type=float, default=0.0,
                 help="replace the context frame inside the observed mask by a wrong one (other time / shifted), "
                      "so the warp wins over the previous frame where they disagree")
-ap.add_argument("--obs_w", type=float, default=0.0, help="extra loss weight on observed (warp-covered) pixels")
+ap.add_argument("--obs_w", type=float, default=0.0,
+                help="extra loss weight on observed (warp-covered) pixels; negative (e.g. -0.7) puts the capacity "
+                     "into the holes, for the hybrid output where observed pixels are pasted over the student")
 ap.add_argument("--p_drop_geo", type=float, default=0.0, help="drop the warp condition (enables guidance on it)")
 ap.add_argument("--init", default="", help="start from a previous student checkpoint")
 ap.add_argument("--free_view", action="store_true", help="train on chase + orbit tracks, camera pose in the ego tokens")
-ap.add_argument("--feat", default="dino", choices=["dino", "dino3"], help="camera feature cache (DINOv2 / DINOv3)")
+ap.add_argument("--feat", default="dino", choices=["dino", "dino3", "rd", "dino+rd"],
+                help="camera feature cache: DINOv2 / DINOv3 / multi-view ReconDrive tokens (prepare_gs.py) / DINOv2 plus "
+                     "ReconDrive through a second, zero-initialized projection (keeps a DINOv2 student's behavior at start)")
+ap.add_argument("--geo_src", default="points", choices=["points", "gs"],
+                help="warp condition: point cloud (prepare_warp.py) or ReconDrive Gaussians + vehicle proxies (prepare_gs.py)")
 ap.add_argument("--val_kind", default="", help="validate only on chunks of this camera kind (chase / orbit)")
 ap.add_argument("--stop_at", type=int, default=0, help="save and stop at this step (short A/B runs on the full schedule)")
 ap.add_argument("--start_step", type=int, default=0,
@@ -57,10 +64,10 @@ class Data:
     def __init__(self, cache, val):
         self.items, self.scenes = [], {}
         for d in sorted(os.path.dirname(p) for p in glob.glob(os.path.join(cache, "*", "index.json"))):
-            if any(v in d for v in VAL_SCENES) != val or (args.geo and not os.path.exists(os.path.join(d, "warp_done"))):
+            if any(v in d for v in VAL_SCENES) != val or (args.geo and not os.path.exists(os.path.join(d, GEO_FILES[args.geo_src][2]))):
                 continue
             idx = json.load(open(os.path.join(d, "index.json")))
-            self.scenes[d] = dict(idx=idx, dino=np.load(os.path.join(d, args.feat + ".npy"), mmap_mode="r"), ego=np.load(os.path.join(d, "ego.npy")),
+            self.scenes[d] = dict(idx=idx, dino=Feats(d, args.feat), ego=np.load(os.path.join(d, "ego.npy")),
                                   cams=np.load(os.path.join(d, "cams.npy")) if args.free_view else None)
             chunks = [(ci, s) for ci, s in idx["chunks"] if args.free_view or idx["chase"][ci].get("kind", "chase") == "chase"]
             self.items += [(d, ci, s) for ci, s in chunks]
@@ -80,7 +87,7 @@ class Data:
             e = torch.from_numpy(ego_vector(sc["ego"], s, sc["idx"]["chase"][ci]))
         g, w = torch.zeros(0), torch.ones(2, z.shape[-2], z.shape[-1])
         if args.geo:
-            g = torch.cat([torch.load(os.path.join(d, "lat", f"{p}{ci}_{s:04d}.pt")).float() for p in ("m", "w")])
+            g = torch.cat([torch.load(os.path.join(d, "lat", f"{p}{ci}_{s:04d}.pt")).float() for p in GEO_FILES[args.geo_src][:2]])
             w = 1 + args.obs_w * g[:4, 1:].mean(0)                       # observed fraction of latent frames 1, 2
             if aug and random.random() < args.p_corrupt:
                 offs = [o for o in (-12, -8, -6, -4, 4, 6, 8, 12) if (d, ci, s + o) in self.have]
@@ -118,7 +125,7 @@ def main():
     train, val = Data(args.cache, False), Data(args.cache, True)
     print(f"train {len(train.items)} chunks / {len(train.scenes)} scenes, val {len(val.items)} chunks", flush=True)
     model = Student(args.wan, rank=args.rank, geo=args.geo, geo_init=args.geo_init,
-                    ego_dim=EGO_DIM_CAM if args.free_view else EGO_DIM).cuda()
+                    ego_dim=EGO_DIM_CAM if args.free_view else EGO_DIM, feat2_dim=feat2_dim(args.feat)).cuda()
     if args.init:
         own = model.state_dict()        # skip tensors whose shape changed (v1 patch embedding without geo inputs)
         src = torch.load(args.init, map_location="cuda")
@@ -144,7 +151,8 @@ def main():
     s0 = args.start_step       # on a continued run the step count starts at s0, with a short re-warmup for the new optimizer
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1, (i + 1) / 200) * (0.5 * (1 + math.cos(math.pi * (s0 + i) / args.steps)) * 0.9 + 0.1))
     os.makedirs(args.out, exist_ok=True)
-    open(os.path.join(args.out, "feat.txt"), "w").write(args.feat)     # read by distill.py / the viewer
+    open(os.path.join(args.out, "feat.txt"), "w").write(args.feat)     # read by distill.py / sample.py / the viewer
+    open(os.path.join(args.out, "geo.txt"), "w").write(args.geo_src)
     rng = random.Random(1)
     pool = [i for i, it in enumerate(val.items) if not args.val_kind or val.kind[it] == args.val_kind]
     val_ids = rng.sample(pool, min(16, len(pool)))
@@ -164,7 +172,7 @@ def main():
             drop = torch.rand(B) < args.p_drop_feat
             if args.geo:
                 g = g * (torch.rand(B) >= args.p_drop_geo).float().view(B, 1, 1, 1, 1).cuda()
-            loss = loss_fn(model, z, f, e, g, t, tc, drop, w if args.obs_w > 0 else None)
+            loss = loss_fn(model, z, f, e, g, t, tc, drop, w if args.obs_w != 0 else None)
             (loss / args.accum).backward()
             run.append(loss.item())
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)

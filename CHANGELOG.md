@@ -2,6 +2,23 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] - v0.3
+
+ReconDrive condition and fully generated output.
+
+### Added
+- One ReconDrive pass per frame (`realityview/ffgs.py`, `realityview/condition.py`): multi-view camera tokens,
+  depth for vehicle proxies and keyframe Gaussians; `prepare_gs.py` builds the training cache.
+- Camera features `dino+rd` (zero-initialized second projection) and `--geo_src gs` in training.
+- Tracked objects (`realityview/tracks.py`): moving cars carried to the current time, textured vehicle proxies.
+- `scripts/demo/freeview_demo.py`: scripted free-view rollout of a held-out scene.
+
+### Changed
+- The geometry condition is the Gaussian render of the target view; nothing is pasted, every pixel is generated.
+- Live viewer in gs mode: vehicle proxies precomputed at start-up (11–17 fps), Gaussian render seeds the context
+  after a view jump.
+- Trained on 56 scenes (was 12), 10000 steps.
+
 ## [0.2.0] - 2026-11-27
 
 Video student with free viewpoint and a real-time drag viewer.

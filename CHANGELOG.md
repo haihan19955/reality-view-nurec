@@ -2,7 +2,24 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - v0.3
+## [Unreleased] - v0.4
+
+Lidar-tuned ReconDrive depth and a layered Gaussian render. The share of the geometry condition within 25% of lidar
+roughly doubles (40–80 m: 0.21 → 0.43).
+
+### Added
+- `scripts/recondrive/finetune_depth.py`: trains ReconDrive's depth head on NuRec lidar; inference stays camera-only.
+  Near-range accuracy (1.5–10 m, within 25%) goes from 0.33 to 0.95 on the held-out scenes.
+- `ReconDrive.load(depth=...)` / `$RV_RD_DEPTH`. `train.py` writes `rd_depth.txt`, `distill.py` copies it, and the
+  demo and the viewer load the same depth head automatically.
+
+### Changed
+- `GaussianBackground.render` is layered: the latest keyframe and the vehicle proxies first, older keyframes only
+  fill holes.
+- Student v0.4 retrained from v0.3 on the rebuilt latents (10000 steps) and distilled (2500 steps). Distant
+  structure is sharper. Use `--steps 2` in the viewer (9–10 fps, much cleaner than 1 step).
+
+## v0.3
 
 ReconDrive condition and fully generated output.
 

@@ -70,6 +70,8 @@ def main():
     ego = np.load(os.path.join(cdir, "ego.npy"))
     N, hz, f = len(meta["frames"]), meta["hz"], meta["chase_f"]
     t0 = time.time()
+    from realityview.ffgs import use_depth_of
+    use_depth_of(os.path.dirname(args.ckpt))                    # ReconDrive depth head the student was trained with
     cond = GsCondition(tdir, meta, dev)
     print(f"condition ready {time.time() - t0:.0f}s", flush=True)
 

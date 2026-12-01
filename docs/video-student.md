@@ -136,10 +136,63 @@ viewer read them. Results on 56 scenes: validation at the highest noise level fe
 11–17 fps (warp ~0.1 s, 1-step generation ~0.26 s per 8 frames): vehicle proxies are precomputed for every frame at
 start-up (~12 s), and after a large view jump the Gaussian render of the new view seeds the context frame.
 
-## 8. Known issues
+## 8. v0.4: lidar-tuned depth, layered Gaussian render
 
-- Side and front views of held-out scenes are blurry; the training curves were still improving at 6000 steps.
+Measured against lidar on the two held-out scenes, the stock ReconDrive depth was the weak link of the v0.3
+condition: the road 5 m ahead came out 1.35–1.87× too far (flat-ground geometry and lidar agree within 3%) and
+varied a lot from frame to frame. v0.4 fixes the depth and how the keyframes are rendered; the generator is unchanged.
+
+- **Depth head fine-tune** (`scripts/recondrive/finetune_depth.py`): only ReconDrive's depth head (32.7M) is trained,
+  on the NuRec lidar of the 54 training scenes (L1 on log depth, 1.5–80 m, lidar seen through foreground objects
+  dropped). Lidar supervises training only; inference stays camera-only. The aggregator tokens (the student's `rd`
+  features) and the Gaussian appearance are untouched. 4000 steps, ~20 min.
+- **Layered render** (`GaussianBackground.render`): the latest keyframe plus the vehicle proxies is rendered alone and
+  the older keyframes only fill its holes, like the v0.2 point warp. Rendered together, Gaussians of keyframes up to
+  1.5 s old sat in front of far structure.
+- The depth head in use is recorded as `rd_depth.txt` next to the checkpoint (`train.py`, copied by `distill.py`);
+  the demo and the viewer load it automatically. Without the file, or with `RV_RD_DEPTH` unset, the stock head is used.
+
+Held-out scenes, share of lidar pixels within 25%:
+
+| | 1–10 m | 10–20 m | 20–40 m | 40–80 m |
+|---|---|---|---|---|
+| ReconDrive depth, stock | 0.33 | 0.68 | 0.70 | 0.58 |
+| ReconDrive depth, lidar-tuned | 0.95 | 0.88 | 0.83 | 0.82 |
+| Geometry condition (v0.3: stock, keyframes together) | 0.51 | 0.38 | 0.31 | 0.21 |
+| Geometry condition (v0.4: tuned, layered) | 0.83 | 0.63 | 0.53 | 0.43 |
+
+The road ratio is now 0.98–0.99; median depth of the condition at 40–80 m is still 0.74× lidar (too close).
+
+```bash
+python scripts/recondrive/finetune_depth.py --out $RV_WORK/checkpoints/recondrive_depth
+export RV_RD_DEPTH=$RV_WORK/checkpoints/recondrive_depth/last.pt
+python scripts/student/prepare_gs.py --force                   # rebuild the gs latents (~2 h, overwrites v0.3's)
+python scripts/student/train.py --geo --free_view --geo_src gs --feat dino+rd \
+    --init $RV_WORK/checkpoints/student_v3/last.pt --p_corrupt 0.5 --p_drop_geo 0.1 \
+    --steps 10000 --out $RV_WORK/checkpoints/student_v4      # ≈ 11.5 h
+python scripts/student/distill.py --teacher $RV_WORK/checkpoints/student_v4/last.pt --steps 2500 \
+    --out $RV_WORK/checkpoints/student_mf_v4                 # ≈ 4.5 h
+bash viewer/run_live.sh --ckpt $RV_WORK/checkpoints/student_mf_v4/last.pt --steps 2
+```
+
+To regenerate v0.3's latents, run `prepare_gs.py --force` with `RV_RD_DEPTH` unset (the layered render applies to
+both).
+
+Results: validation loss at the highest noise level is the same as v0.3 (chase 0.261, orbit 0.306), but it does not
+measure distant detail. In the free-view demo distant buildings, crosswalks and traffic-light poles are clearly
+sharper and colours are closer to the inputs. Distilled 1-step / 2-step x0 error 0.0128 / 0.0063. Viewer: 1 step
+runs at 11–13 fps but textures are noisy; 2 steps run at 9–10 fps (91–97% of real time) and are much cleaner, so use
+`--steps 2`. The layered render costs a second rasterization: the condition step went from ~0.1 s to 0.12–0.46 s
+per 8 frames.
+
+## 9. Known issues
+
 - DINOv3 must run in bf16 (fp16 overflows to NaN); its tokens are scaled ×4.8 to match DINOv2's statistics.
 - Large drag rotations stretch near objects in the reprojection preview until generated frames arrive.
-- v0.3: distant background (trees, buildings) stays blurry, more so with 1–2 step MeanFlow sampling. Below the
-  trained pitch range (8°) the sky has no Gaussians and comes out dark.
+- Side views are still smeared, worst next to a wall or a passing car: the Gaussian condition itself is wrong there
+  (visible in the viewer's inset), so the generator has nothing correct to follow.
+- Tree crowns and sky edges stay blurry; distant structure is still rendered somewhat too close (median 0.74× at
+  40–80 m). A moving car can leave a pink smear on the road.
+- With 1-step MeanFlow the distant detail turns into blotchy noise; 2 steps are much cleaner.
+- Below the trained pitch range (8°) the sky has no Gaussians and comes out dark.
+- The viewer page title always says "MeanFlow 1 步", also when running with `--steps 2`.

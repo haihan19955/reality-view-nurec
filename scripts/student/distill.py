@@ -165,6 +165,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     open(os.path.join(args.out, "feat.txt"), "w").write(FEAT)
     open(os.path.join(args.out, "geo.txt"), "w").write(GEO)
+    _rd = os.path.join(os.path.dirname(args.teacher), "rd_depth.txt")
+    if os.path.exists(_rd):
+        open(os.path.join(args.out, "rd_depth.txt"), "w").write(open(_rd).read())
     val_ids = random.Random(1).sample(range(len(val.items)), 8 if not args.smoke else 1)
     log, t0, run = open(os.path.join(args.out, "log.txt"), "a"), time.time(), []
     for step in range(1, args.steps + 1):

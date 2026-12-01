@@ -69,6 +69,8 @@ if not args.geo:
     args.geo = "gs" if os.path.exists(_gt) and open(_gt).read().strip() == "gs" else "points"
 if args.geo == "gs":
     args.no_paste = True        # v0.3: every pixel is generated, the warp only conditions
+    from realityview.ffgs import use_depth_of
+    use_depth_of(os.path.dirname(args.ckpt))     # ReconDrive depth head the student was trained with
 dev = "cuda"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.html")
 VAL_SCENES = ("e8cf41e8", "ff28f961")

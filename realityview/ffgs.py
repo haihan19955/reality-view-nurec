@@ -36,6 +36,18 @@ TOK_GRID = (8, 14)                     # pooled token grid per camera (112 token
 C0 = 0.28209479177387814
 
 
+def record_depth(out_dir):
+    """write the depth head in use ($RV_RD_DEPTH, "" = stock) next to a student checkpoint (rd_depth.txt)."""
+    open(os.path.join(out_dir, "rd_depth.txt"), "w").write(os.environ.get("RV_RD_DEPTH", ""))
+
+
+def use_depth_of(ckpt_dir):
+    """make ReconDrive.load() use the depth head a student was trained with (its rd_depth.txt), unless overridden."""
+    p = os.path.join(ckpt_dir, "rd_depth.txt")
+    if os.path.exists(p) and "RV_RD_DEPTH" not in os.environ:
+        os.environ["RV_RD_DEPTH"] = open(p).read().strip()
+
+
 class _LoRALinear(nn.Module):
     def __init__(self, lin, rank=8, alpha=32):
         super().__init__()
@@ -83,13 +95,24 @@ class ReconDrive(nn.Module):
         self.min_depth, self.max_depth = min_depth, max_depth
 
     @classmethod
-    def load(cls, ckpt=CKPT, dev="cuda"):
+    def load(cls, ckpt=CKPT, dev="cuda", depth=None):
+        """depth: lidar-fine-tuned depth head (scripts/recondrive/finetune_depth.py); default $RV_RD_DEPTH if set."""
         net = cls()
         sd = torch.load(ckpt, map_location="cpu", weights_only=True)
         sd = sd.get("state_dict", sd)
         r = net.load_state_dict({k[6:]: v for k, v in sd.items() if k.startswith("model.")}, strict=False)
         assert not r.missing_keys, r.missing_keys[:5]
+        depth = depth if depth is not None else os.environ.get("RV_RD_DEPTH", "")
+        if depth:
+            net.depth_head.load_state_dict(torch.load(depth, map_location="cpu", weights_only=True))
+            print("ReconDrive depth head:", depth, flush=True)
         return net.to(dev).eval()
+
+    def depth(self, tok, images, ps):
+        """depth head -> metric depth [B,S,H,W] (float32, ReconDrive's sigmoid range)."""
+        with torch.autocast("cuda", enabled=False):
+            dep, _ = self.depth_head(tok, images=images, patch_start_idx=ps)
+        return (self.min_depth + (self.max_depth - self.min_depth) * torch.sigmoid(torch.log(dep)))[..., 0]
 
     @torch.no_grad()
     def forward(self, images, gaussians=True):
@@ -101,9 +124,8 @@ class ReconDrive(nn.Module):
         S = images.shape[1]
         t = tok[-1][0, :, ps:, 1024:].float().reshape(S, H_IN // 14, W_IN // 14, 1024).permute(0, 3, 1, 2)
         out = dict(tokens=F.adaptive_avg_pool2d(t, TOK_GRID).flatten(2).transpose(1, 2))
+        out["depth"] = self.depth(tok, images, ps)[0]
         with torch.autocast("cuda", enabled=False):
-            dep, _ = self.depth_head(tok, images=images, patch_start_idx=ps)
-            out["depth"] = (self.min_depth + (self.max_depth - self.min_depth) * torch.sigmoid(torch.log(dep)))[0, ..., 0]
             if gaussians:
                 raw = self.gs_head(tok, images=images, patch_start_idx=ps)
                 rot, sc, op, sh = raw.split((4, 3, 1, 3 * self.d_sh), -1)
@@ -227,6 +249,7 @@ class GaussianBackground:
         n = sum(len(g[0]) for g in self.G.values())
         log(f"ReconDrive background: {len(self.keys)} keyframes, {n / 1e6:.1f}M Gaussians")
         self._bg = (None, None)
+        self._lay = (None, None)
 
     @staticmethod
     def keyframe(sp, rgb_k, E_k, t_k, tracks, net, out=None):
@@ -245,15 +268,36 @@ class GaussianBackground:
             self._bg = (tuple(ks), [torch.cat([self.G[k][a] for k in ks]).float() for a in range(5)])
         return self._bg[1]
 
+    def layers(self, j):
+        """(Gaussians of the latest keyframe <= j, Gaussians of the KEYS-1 keyframes before it or None)."""
+        ks = [k for k in self.keys if k <= j][-KEYS:]
+        if self._lay[0] != tuple(ks):
+            cat = lambda kk: [torch.cat([self.G[k][a] for k in kk]).float() for a in range(5)] if kk else None  # noqa: E731
+            self._lay = (tuple(ks), (cat(ks[-1:]), cat(ks[:-1])))
+        return self._lay[1]
+
     @torch.no_grad()
     def render(self, j, c2w, f, W, H):
         """frame j into camera c2w: static Gaussians + vehicle proxies of frame j (Tracks.frame_points must have run
-        for frame j, as the point warp does) -> RGB uint8, mask, depth."""
-        G = self.background(j)
+        for frame j, as the point warp does) -> RGB uint8, mask, depth.
+
+        Layered like the point warp: the latest keyframe (+ proxies) is rendered alone and the older keyframes only
+        fill the pixels it leaves empty. Rendered together, older keyframes' Gaussians sat in front of far structure
+        (vs lidar on held-out scenes, 20-80 m: within 25% for 25% of pixels together, 57% for the latest alone)."""
+        cur, old = self.layers(j)
         prox = self.tracks.prox.get(self.times[j]) if self.tracks is not None else None
+        vact = None
         if prox is not None:
             from realityview.tracks import PROXY_STEP
             P, C, vact = prox
-            keep = self.tracks._inside(G[0], vact) < 0
-            G = [torch.cat([g[keep], p]) for g, p in zip(G, proxy_gaussians(P, C, PROXY_STEP))]
-        return rasterize([g.contiguous() for g in G], c2w, f, W, H)
+            keep = self.tracks._inside(cur[0], vact) < 0
+            cur = [torch.cat([g[keep], p]) for g, p in zip(cur, proxy_gaussians(P, C, PROXY_STEP))]
+        rgb, m, d = rasterize([g.contiguous() for g in cur], c2w, f, W, H)
+        if old is None:
+            return rgb, m, d
+        if vact is not None:
+            keep = self.tracks._inside(old[0], vact) < 0
+            old = [g[keep] for g in old]
+        rgb2, m2, d2 = rasterize([g.contiguous() for g in old], c2w, f, W, H)
+        fill = m2 & ~m
+        return torch.where(fill[..., None], rgb2, rgb), m | m2, torch.where(fill, d2, d)

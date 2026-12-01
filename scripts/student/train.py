@@ -153,6 +153,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     open(os.path.join(args.out, "feat.txt"), "w").write(args.feat)     # read by distill.py / sample.py / the viewer
     open(os.path.join(args.out, "geo.txt"), "w").write(args.geo_src)
+    if args.geo_src == "gs":                  # depth head the gs latents were made with (set RV_RD_DEPTH to match)
+        from realityview.ffgs import record_depth
+        record_depth(args.out)
     rng = random.Random(1)
     pool = [i for i, it in enumerate(val.items) if not args.val_kind or val.kind[it] == args.val_kind]
     val_ids = rng.sample(pool, min(16, len(pool)))
